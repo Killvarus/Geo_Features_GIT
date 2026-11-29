@@ -44,6 +44,11 @@ ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "experiments" / "6p_full_patience300" / "xy_cv1.npz"
 TARGETS = ["Cu", "Ni", "Al", "Co", "Cr", "NO3"]
 N_TRAIN, N_VALID = 2225, 600
+OLP_CONFIG = {
+    "batch_size": 64, "output_dim": 1, "learning_rate": 0.001, "num_epochs": 10**9,
+    "patience": 300, "tolerance": 0.003, "tolerance_mode": "relative", "hidden_dim": 32,
+    "optimizer_type": "adam", "device": "cpu", "enable_cv": False,
+}
 
 
 def parse_alpha(text: str):
@@ -182,22 +187,12 @@ def train_curve(
             y_valid=y_df.iloc[N_TRAIN:N_TRAIN + N_VALID],
             X_test=X.iloc[N_TRAIN + N_VALID:][cols],
             y_test=y_df.iloc[N_TRAIN + N_VALID:],
-            batch_size=64,
             input_dim=k,
-            output_dim=1,
-            learning_rate=0.001,
-            num_epochs=10**9,
-            patience=300,
-            tolerance=0.003,
-            tolerance_mode="relative",
-            hidden_dim=32,
             save_plots_dir=str(run_dir / "learning_curves"),
-            optimizer_type="adam",
             random_state=42,
-            device="cpu",
             log_file=str(run_dir / "training.log"),
-            enable_cv=False,
             scale_inputs=scale_inputs,
+            **OLP_CONFIG,
         )
         # best_val_loss — MSE на validation в единицах y, стандартизованного по train.
         variance_ratio = float(np.var(y.iloc[:N_TRAIN]) / np.var(y.iloc[N_TRAIN:N_TRAIN + N_VALID]))

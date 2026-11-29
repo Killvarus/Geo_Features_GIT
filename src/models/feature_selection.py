@@ -370,6 +370,21 @@ def run_true_backward_selection(
 # =============================================================================
 # NEURAL NETWORK WEIGHTS FEATURE SELECTION
 # =============================================================================
+def network_weight_importance(input_weights: np.ndarray, output_weights: np.ndarray) -> np.ndarray:
+    """Нормированные суммы модулей произведений весов по путям вход–выход."""
+    importance = (np.abs(output_weights) @ np.abs(input_weights)).sum(axis=0)
+    total = importance.sum()
+    return importance / total if total > 0 else importance
+
+
+def boosting_importance(estimator, features) -> pd.Series:
+    """Важности обученного бустинга в порядке входных столбцов."""
+    scores = np.asarray(estimator.feature_importances_, dtype=float)
+    if scores.shape != (len(features),) or not np.isfinite(scores).all():
+        raise ValueError("Модель должна вернуть конечную важность для каждого канала")
+    return pd.Series(scores, index=features, name="Importance")
+
+
 def NN_weight(
     X_train, y_train, X_valid, y_valid,
     batch_size, input_dim, output_dim,
@@ -442,21 +457,7 @@ def NN_weight(
     fc1_weights = model.fc1.weight.data.cpu().numpy()
     fc2_weights = model.fc2.weight.data.cpu().numpy()
     
-    abs_fc1 = np.abs(fc1_weights)
-    abs_fc2 = np.abs(fc2_weights)
-    
-    importance = np.zeros(input_dim)
-    for i in range(input_dim):
-        s = 0.0
-        for k in range(output_dim):
-            for j in range(32):
-                s += abs_fc2[k, j] * abs_fc1[j, i]
-        importance[i] = s
-    
-    if importance.sum() > 0:
-        feature_importance = importance / importance.sum()
-    else:
-        feature_importance = importance
+    feature_importance = network_weight_importance(fc1_weights.astype(float), fc2_weights.astype(float))
     
     sorted_indices = np.argsort(feature_importance)[::-1]
     top_750_indices = sorted_indices[:750]

@@ -1,0 +1,2 @@
+xgboost>=2.1,<4
+optuna>=4,<5

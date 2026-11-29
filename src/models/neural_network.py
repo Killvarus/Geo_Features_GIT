@@ -213,6 +213,7 @@ def OLP(
     log_file: Optional[str] = None,
     enable_cv: bool = True,
     scale_inputs: bool | str = True,
+    return_feature_importance: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict]:
     """Обучение OLP с early stopping по validation loss."""
     log_path = Path(log_file) if log_file else None
@@ -414,6 +415,14 @@ def OLP(
         'random_state': random_state,
         'device': str(device),
     }
+    if return_feature_importance:
+        if not hidden_dim:
+            raise ValueError("Важности по весам требуют скрытого слоя")
+        from .feature_selection import network_weight_importance
+        training_history["feature_importance"] = network_weight_importance(
+            model.network[0].weight.detach().cpu().numpy().astype(float),
+            model.network[-1].weight.detach().cpu().numpy().astype(float),
+        )
 
     if save_model_path:
         model_dir = os.path.dirname(save_model_path)
