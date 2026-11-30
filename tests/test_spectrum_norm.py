@@ -48,6 +48,17 @@ def test_max_and_snv_statistics_ignore_scatter():
     np.testing.assert_allclose(snv[:, mask].std(axis=1), 1.0)
 
 
+def test_max_all_includes_scatter_without_removing_channels():
+    X = _spectra()
+    mask = fluorescence_mask()
+    outside = normalize_spectra(X, "max", n_train=len(X))
+    full = normalize_spectra(X, "max_all", n_train=len(X))
+    assert full.shape == X.shape
+    np.testing.assert_allclose(full.max(axis=1), 1.0)
+    np.testing.assert_allclose(full, X / X.max(axis=1, keepdims=True))
+    assert np.all(full[:, mask].max(axis=1) < outside[:, mask].max(axis=1))
+
+
 def test_row_max_scales_each_excitation_row_separately():
     X = _spectra()
     rows = normalize_spectra(X, "row_max", n_train=len(X)).reshape(len(X), 27, 201)

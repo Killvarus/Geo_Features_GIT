@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
 from time import perf_counter
@@ -38,20 +39,21 @@ XGB_ANCHOR = {"max_depth": 5, "learning_rate": .3, "subsample": 1.0, "colsample_
               "min_child_weight": 1, "reg_lambda": 1.0}
 
 
-def root(project):
-    return project / "experiments" / "6p_selector_comparison"
+def root(project, mode="zscore"):
+    name = "6p_selector_comparison" if mode == "zscore" else f"6p_selector_comparison_{mode}"
+    return project / "experiments" / name
 
 
-def rank_path(project, split, selector, ion):
-    return root(project) / split / "rankings" / selector / ion
+def rank_path(project, split, selector, ion, mode="zscore"):
+    return root(project, mode) / split / "rankings" / selector / ion
 
 
-def tuning_path(project, split, ion):
-    return root(project) / split / "tuning" / ion
+def tuning_path(project, split, ion, mode="zscore"):
+    return root(project, mode) / split / "tuning" / ion
 
 
-def model_path(project, split, selector, evaluator, ion, k):
-    return root(project) / split / "models" / evaluator / selector / ion / f"k{k}"
+def model_path(project, split, selector, evaluator, ion, k, mode="zscore"):
+    return root(project, mode) / split / "models" / evaluator / selector / ion / f"k{k}"
 
 
 def write_json(path, data):
@@ -65,17 +67,19 @@ def inner_partition(x, y):
     return train_test_split(x, y, test_size=.2, random_state=SEEDS[0])
 
 
-def tune(project, split, ion):
-    directory = tuning_path(project, split, ion)
+def tune(project, split, ion, *, mode="zscore"):
+    directory = tuning_path(project, split, ion, mode)
     result = directory / "best.json"
     if result.is_file():
         return
     directory.mkdir(parents=True, exist_ok=True)
-    X, y = load(project, split, ion, "max")
+    X, y = load(project, split, ion, "max_all" if mode == "max_all" else "max")
     x_fit, x_valid, y_fit, y_valid = inner_partition(X.iloc[:N_TRAIN], y.iloc[:N_TRAIN])
-    scaler = StandardScaler().fit(x_fit)
-    x_fit = scaler.transform(x_fit).astype(np.float32)
-    x_valid = scaler.transform(x_valid).astype(np.float32)
+    if mode == "zscore":
+        scaler = StandardScaler().fit(x_fit)
+        x_fit, x_valid = scaler.transform(x_fit), scaler.transform(x_valid)
+    x_fit, x_valid = x_fit.astype(np.float32), x_valid.astype(np.float32)
+
     def objective(trial):
         params = {
             "max_depth": trial.suggest_int("max_depth", 2, 6),
@@ -113,15 +117,15 @@ def tune(project, split, ion):
     })
 
 
-def read_tuning(project, split, ion):
-    return json.loads((tuning_path(project, split, ion) / "best.json").read_text(encoding="utf-8"))
+def read_tuning(project, split, ion, mode="zscore"):
+    return json.loads((tuning_path(project, split, ion, mode) / "best.json").read_text(encoding="utf-8"))
 
 
-def olp_fit(x_train, y_train, x_valid, y_valid, x_test, y_test, seed, log_file, *, weights=False):
+def olp_fit(x_train, y_train, x_valid, y_valid, x_test, y_test, seed, log_file, *, weights=False, mode="zscore"):
     *_, history = OLP(
         x_train, y_train.to_frame(), x_valid, y_valid.to_frame(), x_test, y_test.to_frame(),
         input_dim=x_train.shape[1], random_state=seed, log_file=str(log_file),
-        return_feature_importance=weights, **OLP_CONFIG,
+        return_feature_importance=weights, scale_inputs=mode == "zscore", **OLP_CONFIG,
     )
     return history
 
@@ -134,25 +138,28 @@ def ranking_from_scores(columns, scores):
                          "Importance": scores[order]})
 
 
-def rank(project, split, selector, ion):
-    directory = rank_path(project, split, selector, ion)
+def rank(project, split, selector, ion, *, mode="zscore"):
+    directory = rank_path(project, split, selector, ion, mode)
     result = directory / "selection.json"
     if result.is_file():
         checked_ranking(directory / "ranking.csv")
         return
     directory.mkdir(parents=True, exist_ok=True)
-    X, y = load(project, split, ion, "max")
+    X, y = load(project, split, ion, "max_all" if mode == "max_all" else "max")
     x_train, y_train = X.iloc[:N_TRAIN], y.iloc[:N_TRAIN]
     started = perf_counter()
     detail = {}
     if selector in ("rfe", "bsbs"):
-        estimator = (LinearPPOP(alpha=ALPHA, step=STEP, cv=CV, scaling="zscore") if selector == "bsbs"
-                     else LinearRFE(alpha=ALPHA, step=STEP, scaling="zscore"))
+        # "center" сохраняет масштаб входов и учитывает свободный член Ridge.
+        scaling = "center" if mode != "zscore" else "zscore"
+        estimator = (LinearPPOP(alpha=ALPHA, step=STEP, cv=CV, scaling=scaling) if selector == "bsbs"
+                     else LinearRFE(alpha=ALPHA, step=STEP, scaling=scaling))
         estimator.fit(x_train, y_train)
         ranking = estimator.ranking_frame()
     elif selector == "gb_importance":
-        x_fit = StandardScaler().fit_transform(x_train).astype(np.float32)
-        tuned = read_tuning(project, split, ion)
+        x_fit = x_train if mode != "zscore" else StandardScaler().fit_transform(x_train)
+        x_fit = x_fit.astype(np.float32)
+        tuned = read_tuning(project, split, ion, mode)
         estimator = XGBRegressor(**tuned["parameters"]).fit(x_fit, y_train)
         scores = boosting_importance(estimator, X.columns).to_numpy()
         ranking = ranking_from_scores(X.columns, scores)
@@ -160,7 +167,7 @@ def rank(project, split, selector, ion):
     else:
         x_fit, x_valid, y_fit, y_valid = inner_partition(x_train, y_train)
         histories = [olp_fit(x_fit, y_fit, x_valid, y_valid, x_valid, y_valid, seed,
-                             directory / f"network_{seed}.log", weights=True) for seed in SEEDS]
+                             directory / f"network_{seed}.log", weights=True, mode=mode) for seed in SEEDS]
         scores = np.mean([item["feature_importance"] for item in histories], axis=0)
         ranking = ranking_from_scores(X.columns, scores)
         detail["network_runs"] = [{"seed": seed, "epochs": item["stopped_epoch"],
@@ -179,18 +186,18 @@ def measurements(y_valid, y_test, valid, test, seconds, seed, **detail):
             **detail}
 
 
-def evaluate(project, split, selector, evaluator, ion, ks):
-    X, y = load(project, split, ion, "max")
+def evaluate(project, split, selector, evaluator, ion, ks, *, mode="zscore"):
+    X, y = load(project, split, ion, "max_all" if mode == "max_all" else "max")
     if selector == "all_channels":
         ranking = X.columns.tolist()
     else:
-        directory = rank_path(project, split, selector, ion)
+        directory = rank_path(project, split, selector, ion, mode)
         ranking = checked_ranking(directory / "ranking.csv").sort_values("Individual_Rank")["Feature"].tolist()
     border = N_TRAIN + N_VALID
     y_train, y_valid, y_test = y.iloc[:N_TRAIN], y.iloc[N_TRAIN:border], y.iloc[border:]
-    tuned = read_tuning(project, split, ion) if evaluator == "xgboost" else None
+    tuned = read_tuning(project, split, ion, mode) if evaluator == "xgboost" else None
     for k in ks:
-        directory = model_path(project, split, selector, evaluator, ion, k)
+        directory = model_path(project, split, selector, evaluator, ion, k, mode)
         result = directory / "point.json"
         if result.is_file() and (directory / "predictions.npz").is_file():
             continue
@@ -203,7 +210,7 @@ def evaluate(project, split, selector, evaluator, ion, ks):
         if evaluator == "perceptron":
             for seed in SEEDS:
                 h = olp_fit(x_train, y_train, x_valid, y_valid, x_test, y_test, seed,
-                            directory / f"training_{seed}.log")
+                            directory / f"training_{seed}.log", mode=mode)
                 valid, test = np.ravel(h["valid_pred"]), np.ravel(h["test_pred"])
                 runs.append(measurements(y_valid, y_test, valid, test, h["total_time"], seed,
                                          epochs=h["stopped_epoch"], best_epoch=h["best_epoch"] + 1))
@@ -212,8 +219,10 @@ def evaluate(project, split, selector, evaluator, ion, ks):
                 np.savez_compressed(directory / f"learning_{seed}.npz",
                                     train=h["train_losses"], valid=h["val_losses"])
         else:
-            scaler = StandardScaler().fit(x_train)
-            x_fit, x_val, x_eval = (scaler.transform(part) for part in (x_train, x_valid, x_test))
+            x_fit, x_val, x_eval = x_train, x_valid, x_test
+            if mode == "zscore":
+                scaler = StandardScaler().fit(x_train)
+                x_fit, x_val, x_eval = (scaler.transform(part) for part in (x_train, x_valid, x_test))
             model = Ridge(alpha=ALPHA) if evaluator == "ridge" else XGBRegressor(**tuned["parameters"])
             if tuned is not None:
                 x_fit, x_val, x_eval = (part.astype(np.float32) for part in (x_fit, x_val, x_eval))
@@ -244,8 +253,8 @@ def write_csv(path, rows):
         temporary.replace(path)
 
 
-def export(project):
-    destination = root(project)
+def export(project, mode="zscore"):
+    destination = root(project, mode)
     selections, tunings, points, runs = {}, {}, [], []
     for path in sorted(destination.glob("cv*/rankings/*/*/selection.json")):
         split, _, selector, ion, _ = path.relative_to(destination).parts
@@ -282,21 +291,29 @@ def export(project):
     write_csv(destination / "tuning.csv", list(tunings.values()))
 
 
-def run(project, splits, workers):
+def run(project, splits, workers, *, mode="zscore"):
     ensure_caches(project, splits)
+    write_json(root(project, mode) / "protocol.json", {
+        "spectrum_norm": "max", "rayleigh_in_maximum": mode == "max_all",
+        "channel_norm": "raw" if mode != "zscore" else "zscore",
+        "ridge_fit_intercept": True, "ridge_alpha": ALPHA, "bsbs_cv": CV,
+        "step": STEP, "seeds": SEEDS, "sizes": SIZES, "xgboost_trials": TRIALS,
+    })
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
         for split in splits:
-            run_jobs(pool, tune, ((project, split, ion) for ion in TARGETS), f"{split} · подбор XGBoost")
-            run_jobs(pool, rank, ((project, split, selector, ion) for selector in SELECTORS for ion in TARGETS),
+            run_jobs(pool, partial(tune, mode=mode),
+                     ((project, split, ion) for ion in TARGETS), f"{split} · подбор XGBoost")
+            run_jobs(pool, partial(rank, mode=mode),
+                     ((project, split, selector, ion) for selector in SELECTORS for ion in TARGETS),
                      f"{split} · ранжирования")
-            export(project)
+            export(project, mode)
             for model in MODELS:
                 jobs = [(project, split, selector, model, ion, SIZES[split])
                         for selector in SELECTORS for ion in TARGETS]
                 jobs += [(project, split, "all_channels", model, ion, (FULL,)) for ion in TARGETS]
-                run_jobs(pool, evaluate, jobs, f"{split} · {model}")
-                export(project)
+                run_jobs(pool, partial(evaluate, mode=mode), jobs, f"{split} · {model}")
+                export(project, mode)
 
 
 def main():
@@ -304,19 +321,25 @@ def main():
     parser.add_argument("--project", type=Path, default=Path.cwd())
     parser.add_argument("--splits", choices=tuple(SIZES), nargs="+", default=list(SIZES))
     parser.add_argument("--workers", type=int, choices=range(1, 7), default=6)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--max-only", dest="mode", action="store_const", const="max_only",
+                       help="максимум вне полос Рэлея, без масштабирования каналов")
+    modes.add_argument("--max-including-rayleigh", dest="mode", action="store_const", const="max_all",
+                       help="максимум по всей матрице, без масштабирования каналов")
+    parser.set_defaults(mode="zscore")
     parser.add_argument("--status", action="store_true")
     args = parser.parse_args()
     project = args.project.resolve()
     if args.status:
         for split in dict.fromkeys(args.splits):
-            folder = root(project) / split
+            folder = root(project, args.mode) / split
             n_points = sum(1 for _ in folder.glob("models/*/*/*/k*/point.json"))
             n_ranks = sum(1 for _ in folder.glob("rankings/*/*/selection.json"))
             n_tunings = sum(1 for _ in folder.glob("tuning/*/best.json"))
             expected = (len(SELECTORS) * len(SIZES[split]) + 1) * len(MODELS) * len(TARGETS)
             print(f"{split}: точек {n_points}/{expected}, рейтингов {n_ranks}/24, подборов {n_tunings}/6")
         return
-    run(project, tuple(dict.fromkeys(args.splits)), args.workers)
+    run(project, tuple(dict.fromkeys(args.splits)), args.workers, mode=args.mode)
 
 
 if __name__ == "__main__":

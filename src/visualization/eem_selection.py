@@ -199,6 +199,15 @@ def parts_matrix(parts: dict[str, int]) -> np.ndarray:
     return matrix
 
 
+def _draw_intensity_contours(ax, spectrum: np.ndarray, *, colors="black", linewidths=0.6, alpha=0.7):
+    _, vmax = color_limits(spectrum)
+    return ax.contour(
+        EM_NM, EXC_NM, spectrum,
+        levels=vmax * np.array([0.1, 0.3, 0.6, 0.9]),
+        colors=colors, linewidths=linewidths, alpha=alpha,
+    )
+
+
 def _draw_parts(ax, spectrum: np.ndarray, parts: np.ndarray, n_parts: int):
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
@@ -210,16 +219,7 @@ def _draw_parts(ax, spectrum: np.ndarray, parts: np.ndarray, n_parts: int):
         np.ma.masked_equal(parts, 0), origin="lower", aspect="auto", cmap=cmap, norm=norm, extent=extent
     )
     # Изолинии среднего спектра — чтобы видеть, где пик и линии рассеяния.
-    _, vmax = color_limits(spectrum)
-    ax.contour(
-        EM_NM,
-        EXC_NM,
-        spectrum,
-        levels=vmax * np.array([0.1, 0.3, 0.6, 0.9]),
-        colors="black",
-        linewidths=0.6,
-        alpha=0.7,
-    )
+    _draw_intensity_contours(ax, spectrum)
     return image
 
 
@@ -276,3 +276,50 @@ def save_parts_grid(
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=120, bbox_inches="tight")
     plt.close(fig)
+
+
+def save_frequency_grid(
+    spectrum: np.ndarray,
+    panels: list[tuple[str, np.ndarray]],
+    title: str,
+    path: Path,
+    max_count: int,
+) -> None:
+    """Карта числа попаданий в отбор с изолиниями среднего спектра."""
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+
+    shape = (N_EXC, N_EM)
+    if spectrum.shape != shape or not panels or any(counts.shape != shape for _, counts in panels):
+        raise ValueError(f"нужны матрицы {(N_EXC, N_EM)}")
+    ncols = 3
+    nrows = math.ceil(len(panels) / ncols)
+    colors = plt.get_cmap("turbo")(np.linspace(0, 1, max_count + 1))
+    cmap = ListedColormap(colors)
+    norm = BoundaryNorm(np.arange(-0.5, max_count + 1.5), cmap.N)
+    extent = (EM_NM[0] - 0.5, EM_NM[-1] + 0.5, EXC_NM[0] - 2.5, EXC_NM[-1] + 2.5)
+
+    with plt.rc_context({"font.family": "Times New Roman", "font.size": 13}):
+        fig, axes = plt.subplots(
+            nrows, ncols, figsize=(15.4, 3.8 * nrows), squeeze=False,
+            sharex=True, sharey=True, layout="constrained",
+        )
+        for ax, (label, counts) in zip(axes.flat, panels):
+            image = ax.imshow(
+                counts, origin="lower", aspect="auto", interpolation="nearest",
+                cmap=cmap, norm=norm, extent=extent,
+            )
+            _draw_intensity_contours(ax, spectrum, linewidths=2.1, alpha=0.9)
+            _draw_intensity_contours(ax, spectrum, colors="white", linewidths=1.2, alpha=1.0)
+            ax.set_title(label, fontsize=15)
+            ax.set_xticks(range(375, 576, 50))
+            ax.set_yticks(range(280, 411, 30))
+        for ax in axes.ravel()[len(panels):]:
+            ax.set_axis_off()
+        fig.suptitle(title, fontsize=17)
+        fig.supxlabel("Длина волны испускания, нм")
+        fig.supylabel("Длина волны возбуждения, нм")
+        bar = fig.colorbar(image, ax=axes.ravel().tolist(), ticks=range(max_count + 1), shrink=0.93)
+        bar.set_label("Число попаданий в отбор")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=180, bbox_inches="tight")
+        plt.close(fig)

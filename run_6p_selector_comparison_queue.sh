@@ -5,14 +5,38 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 python_bin=${1:?Укажи абсолютный путь к Python из geoVenv}
 shift
 
-mkdir -p logs/6p_selector_comparison
-exec 9>logs/6p_selector_comparison/queue.lock
+if [[ "${1:-}" == --compare-rayleigh ]]; then
+    shift
+    mkdir -p logs/6p_selector_rayleigh
+    exec 8>logs/6p_selector_rayleigh/queue.lock
+    flock -n 8 || { printf '%s\n' 'Парная очередь уже работает.' >&2; exit 1; }
+    printf '%s: этап 1/2 · максимум вне полос Рэлея\n' "$(date -Is)"
+    bash "${BASH_SOURCE[0]}" "$python_bin" --max-only "$@"
+    printf '%s: этап 2/2 · максимум по всей матрице\n' "$(date -Is)"
+    bash "${BASH_SOURCE[0]}" "$python_bin" --max-including-rayleigh "$@"
+    printf '%s: оба этапа завершены\n' "$(date -Is)"
+    exit 0
+fi
+
+experiment=6p_selector_comparison
+analysis_flag=
+for arg in "$@"; do
+    case "$arg" in
+        --max-only) experiment=6p_selector_comparison_max_only; analysis_flag=$arg ;;
+        --max-including-rayleigh) experiment=6p_selector_comparison_max_all; analysis_flag=$arg ;;
+    esac
+done
+mkdir -p "logs/$experiment"
+exec 9>"logs/$experiment/queue.lock"
 flock -n 9 || { printf '%s\n' 'Очередь уже работает.' >&2; exit 1; }
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1
 
 printf '%s: начало сравнения методов отбора 6P\n' "$(date -Is)"
 "$python_bin" run_6p_selector_comparison.py --project "$PWD" "$@"
-archive=6p_selector_comparison_results.tar.gz
-tar -czf "$archive.tmp" experiments/6p_selector_comparison
+if [[ -n "$analysis_flag" ]]; then
+    "$python_bin" analyze_6p_selector_comparison.py "$analysis_flag"
+fi
+archive="${experiment}_results.tar.gz"
+tar -czf "$archive.tmp" "experiments/$experiment"
 mv -- "$archive.tmp" "$archive"
 printf '%s: архив готов: %s/%s\n' "$(date -Is)" "$PWD" "$archive"

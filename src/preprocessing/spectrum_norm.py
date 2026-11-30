@@ -80,8 +80,9 @@ def normalize_spectra(X: np.ndarray, method: str, n_train: int) -> np.ndarray:
     mask = fluorescence_mask()
     if method == "raw":
         return X.copy()
-    if method == "max":
-        return X / _positive(X[:, mask].max(axis=1, keepdims=True), "максимум")
+    if method in ("max", "max_all"):
+        region = X if method == "max_all" else X[:, mask]
+        return X / _positive(region.max(axis=1, keepdims=True), "максимум")
     if method == "area":
         return X / _positive(X[:, mask].sum(axis=1, keepdims=True), "площадь")
     if method == "snv":
@@ -91,4 +92,4 @@ def normalize_spectra(X: np.ndarray, method: str, n_train: int) -> np.ndarray:
         cube = X.reshape(len(X), N_EXC, N_EM)
         inside = np.where(mask.reshape(N_EXC, N_EM)[None], np.abs(cube), 0.0)
         return (cube / _positive(inside.max(axis=2, keepdims=True), "максимум строки")).reshape(len(X), -1)
-    raise ValueError(f"нормировка по спектру должна быть одной из {SPECTRUM_NORMS}")
+    raise ValueError(f"нормировка по спектру должна быть одной из {(*SPECTRUM_NORMS, 'max_all')}")
