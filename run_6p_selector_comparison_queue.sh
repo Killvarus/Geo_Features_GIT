@@ -5,6 +5,22 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 python_bin=${1:?Укажи абсолютный путь к Python из geoVenv}
 shift
 
+if [[ "${1:-}" == --sgd-cv1 ]]; then
+    shift
+    experiment=6p_sgd_cv1_rayleigh_7nm_rfe_step1
+    mkdir -p "logs/$experiment"
+    exec 8>"logs/$experiment/queue.lock"
+    flock -n 8 || { printf '%s\n' 'Очередь CV1 · SGD уже работает.' >&2; exit 1; }
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1
+    printf '%s: начало CV1 · SGD\n' "$(date -Is)"
+    "$python_bin" run_6p_sgd_comparison.py "$@"
+    archive="${experiment}_results.tar.gz"
+    tar -czf "$archive.tmp" "experiments/$experiment"
+    mv -- "$archive.tmp" "$archive"
+    printf '%s: архив готов: %s/%s\n' "$(date -Is)" "$PWD" "$archive"
+    exit 0
+fi
+
 if [[ "${1:-}" == --compare-rayleigh ]]; then
     shift
     mkdir -p logs/6p_selector_rayleigh
@@ -24,6 +40,8 @@ for arg in "$@"; do
     case "$arg" in
         --max-only) experiment=6p_selector_comparison_max_only; analysis_flag=$arg ;;
         --max-including-rayleigh) experiment=6p_selector_comparison_max_all; analysis_flag=$arg ;;
+        --max-excluding-raman) experiment=6p_selector_comparison_max_no_raman; analysis_flag=$arg ;;
+        --max-rayleigh-7nm) experiment=6p_selector_comparison_max_rayleigh_7nm; analysis_flag=$arg ;;
     esac
 done
 mkdir -p "logs/$experiment"

@@ -23,25 +23,38 @@ from run_6p_normalization_followup import ALPHA, CV, FULL, KS, STEP, checked_ran
 from src.models.feature_selection import boosting_importance
 from src.models.linear_selection import LinearPPOP, LinearRFE
 from src.models.neural_network import OLP
+from src.preprocessing.spectrum_norm import LAB_RAYLEIGH_HALF_WIDTH_NM, WATER_RAMAN_SHIFT_CM_INV
 
 
 SIZES = {"cv1": KS, "cv2": (100, 500, 3000), "cv3": (100, 500, 3000)}
+SPECTRUM_BY_MODE = {
+    "zscore": "max", "max_only": "max", "max_all": "max_all",
+    "max_no_raman": "max_no_raman", "max_rayleigh_7nm": "max_rayleigh_7nm",
+}
 SELECTORS = ("gb_importance", "rfe", "bsbs", "nn_weights")
 MODELS = ("ridge", "xgboost", "perceptron")
 SEEDS = (42, 43)
 TRIALS = 30
 MAX_TREES = 800
+MAX_TREES_RAYLEIGH_7NM = 1600
 STOP_ROUNDS = 40
+RFE_REFRESH_EVERY = 256
 METRICS = ("mae_valid", "mae_test", "r2_valid", "r2_test")
 XGB_OPTIONS = {"objective": "reg:squarederror", "importance_type": "gain",
                "tree_method": "hist", "max_bin": 128, "n_jobs": 1, "random_state": SEEDS[0]}
 XGB_ANCHOR = {"max_depth": 5, "learning_rate": .3, "subsample": 1.0, "colsample_bytree": 1.0,
               "min_child_weight": 1, "reg_lambda": 1.0}
+XGB_RAYLEIGH_7NM_ANCHOR = {"max_depth": 3, "learning_rate": .075, "subsample": .85,
+                          "colsample_bytree": .8, "min_child_weight": 4, "reg_lambda": 4.0}
 
 
 def root(project, mode="zscore"):
     name = "6p_selector_comparison" if mode == "zscore" else f"6p_selector_comparison_{mode}"
     return project / "experiments" / name
+
+
+def rfe_step(mode):
+    return 1 if mode == "max_rayleigh_7nm" else STEP
 
 
 def rank_path(project, split, selector, ion, mode="zscore"):
@@ -67,18 +80,19 @@ def inner_partition(x, y):
     return train_test_split(x, y, test_size=.2, random_state=SEEDS[0])
 
 
-def tune(project, split, ion, *, mode="zscore"):
-    directory = tuning_path(project, split, ion, mode)
+def tune(project, split, ion, *, mode="zscore", destination=None):
+    directory = tuning_path(project, split, ion, mode) if destination is None else destination / split / "tuning" / ion
     result = directory / "best.json"
     if result.is_file():
         return
     directory.mkdir(parents=True, exist_ok=True)
-    X, y = load(project, split, ion, "max_all" if mode == "max_all" else "max")
+    X, y = load(project, split, ion, SPECTRUM_BY_MODE[mode])
     x_fit, x_valid, y_fit, y_valid = inner_partition(X.iloc[:N_TRAIN], y.iloc[:N_TRAIN])
     if mode == "zscore":
         scaler = StandardScaler().fit(x_fit)
         x_fit, x_valid = scaler.transform(x_fit), scaler.transform(x_valid)
     x_fit, x_valid = x_fit.astype(np.float32), x_valid.astype(np.float32)
+    max_trees = MAX_TREES_RAYLEIGH_7NM if mode == "max_rayleigh_7nm" else MAX_TREES
 
     def objective(trial):
         params = {
@@ -89,7 +103,7 @@ def tune(project, split, ion, *, mode="zscore"):
             "min_child_weight": trial.suggest_int("min_child_weight", 1, 16, log=True),
             "reg_lambda": trial.suggest_float("reg_lambda", .1, 30., log=True),
         }
-        model = XGBRegressor(**XGB_OPTIONS, **params, n_estimators=MAX_TREES, eval_metric="mae",
+        model = XGBRegressor(**XGB_OPTIONS, **params, n_estimators=max_trees, eval_metric="mae",
                              early_stopping_rounds=STOP_ROUNDS)
         model.fit(x_fit, y_fit, eval_set=[(x_valid, y_valid)], verbose=False)
         trial.set_user_attr("n_estimators", model.best_iteration + 1)
@@ -101,7 +115,8 @@ def tune(project, split, ion, *, mode="zscore"):
                                     sampler=optuna.samplers.TPESampler(seed=SEEDS[0]),
                                     storage=storage, load_if_exists=True)
         if not study.trials:
-            study.enqueue_trial(XGB_ANCHOR)
+            anchor = XGB_RAYLEIGH_7NM_ANCHOR if mode == "max_rayleigh_7nm" else XGB_ANCHOR
+            study.enqueue_trial(anchor)
         completed = study.get_trials(states=(optuna.trial.TrialState.COMPLETE,))
         study.optimize(objective, n_trials=max(0, TRIALS - len(completed)))
         completed = study.get_trials(states=(optuna.trial.TrialState.COMPLETE,))
@@ -138,14 +153,15 @@ def ranking_from_scores(columns, scores):
                          "Importance": scores[order]})
 
 
-def rank(project, split, selector, ion, *, mode="zscore"):
-    directory = rank_path(project, split, selector, ion, mode)
+def rank(project, split, selector, ion, *, mode="zscore", destination=None, network_config=None):
+    destination = root(project, mode) if destination is None else destination
+    directory = destination / split / "rankings" / selector / ion
     result = directory / "selection.json"
     if result.is_file():
         checked_ranking(directory / "ranking.csv")
         return
     directory.mkdir(parents=True, exist_ok=True)
-    X, y = load(project, split, ion, "max_all" if mode == "max_all" else "max")
+    X, y = load(project, split, ion, SPECTRUM_BY_MODE[mode])
     x_train, y_train = X.iloc[:N_TRAIN], y.iloc[:N_TRAIN]
     started = perf_counter()
     detail = {}
@@ -153,21 +169,34 @@ def rank(project, split, selector, ion, *, mode="zscore"):
         # "center" сохраняет масштаб входов и учитывает свободный член Ridge.
         scaling = "center" if mode != "zscore" else "zscore"
         estimator = (LinearPPOP(alpha=ALPHA, step=STEP, cv=CV, scaling=scaling) if selector == "bsbs"
-                     else LinearRFE(alpha=ALPHA, step=STEP, scaling=scaling))
+                     else LinearRFE(alpha=ALPHA, step=rfe_step(mode), scaling=scaling,
+                                    refresh_every=RFE_REFRESH_EVERY))
         estimator.fit(x_train, y_train)
         ranking = estimator.ranking_frame()
     elif selector == "gb_importance":
         x_fit = x_train if mode != "zscore" else StandardScaler().fit_transform(x_train)
         x_fit = x_fit.astype(np.float32)
-        tuned = read_tuning(project, split, ion, mode)
+        tuned = json.loads((destination / split / "tuning" / ion / "best.json").read_text(encoding="utf-8"))
         estimator = XGBRegressor(**tuned["parameters"]).fit(x_fit, y_train)
         scores = boosting_importance(estimator, X.columns).to_numpy()
         ranking = ranking_from_scores(X.columns, scores)
         detail["nonzero_importance"] = int(np.count_nonzero(scores))
     else:
         x_fit, x_valid, y_fit, y_valid = inner_partition(x_train, y_train)
-        histories = [olp_fit(x_fit, y_fit, x_valid, y_valid, x_valid, y_valid, seed,
-                             directory / f"network_{seed}.log", weights=True, mode=mode) for seed in SEEDS]
+        histories = []
+        for seed in SEEDS:
+            log_file = directory / f"network_{seed}.log"
+            if network_config is None:
+                history = olp_fit(x_fit, y_fit, x_valid, y_valid, x_valid, y_valid, seed,
+                                  log_file, weights=True, mode=mode)
+            else:
+                *_, history = OLP(
+                    x_fit, y_fit.to_frame(), x_valid, y_valid.to_frame(), x_valid, y_valid.to_frame(),
+                    input_dim=x_fit.shape[1], random_state=seed, log_file=str(log_file),
+                    return_feature_importance=True, **network_config,
+                )
+            histories.append(history)
+        detail["network_optimizer"] = "adam" if network_config is None else network_config["optimizer_type"]
         scores = np.mean([item["feature_importance"] for item in histories], axis=0)
         ranking = ranking_from_scores(X.columns, scores)
         detail["network_runs"] = [{"seed": seed, "epochs": item["stopped_epoch"],
@@ -175,6 +204,10 @@ def rank(project, split, selector, ion, *, mode="zscore"):
                                   for seed, item in zip(SEEDS, histories)]
     seconds = perf_counter() - started
     ranking.to_csv(directory / "ranking.csv", index=False)
+    if selector == "rfe":
+        detail["step"] = rfe_step(mode)
+        if rfe_step(mode) == 1:
+            estimator.history_.to_csv(directory / "history.csv", index=False)
     write_json(result, {"selection_seconds": seconds, **detail})
 
 
@@ -187,7 +220,7 @@ def measurements(y_valid, y_test, valid, test, seconds, seed, **detail):
 
 
 def evaluate(project, split, selector, evaluator, ion, ks, *, mode="zscore"):
-    X, y = load(project, split, ion, "max_all" if mode == "max_all" else "max")
+    X, y = load(project, split, ion, SPECTRUM_BY_MODE[mode])
     if selector == "all_channels":
         ranking = X.columns.tolist()
     else:
@@ -293,11 +326,23 @@ def export(project, mode="zscore"):
 
 def run(project, splits, workers, *, mode="zscore"):
     ensure_caches(project, splits)
-    write_json(root(project, mode) / "protocol.json", {
-        "spectrum_norm": "max", "rayleigh_in_maximum": mode == "max_all",
+    destination = root(project, mode)
+    protocol = destination / "protocol.json"
+    if mode == "max_rayleigh_7nm" and any(destination.glob("cv[123]")):
+        previous = json.loads(protocol.read_text(encoding="utf-8")) if protocol.is_file() else {}
+        if previous.get("rfe_step") != 1:
+            raise ValueError(f"{destination}: сохранённые результаты рассчитаны без подтверждения RFE с шагом 1")
+    write_json(protocol, {
+        "spectrum_norm": SPECTRUM_BY_MODE[mode], "rayleigh_in_maximum": mode == "max_all",
+        "rayleigh_half_width_nm": [LAB_RAYLEIGH_HALF_WIDTH_NM] * 2 if mode == "max_rayleigh_7nm" else None,
+        "rayleigh_zeroed_on_input": mode == "max_rayleigh_7nm",
+        "excluded_raman_shift_cm_inv": WATER_RAMAN_SHIFT_CM_INV if mode == "max_no_raman" else None,
         "channel_norm": "raw" if mode != "zscore" else "zscore",
         "ridge_fit_intercept": True, "ridge_alpha": ALPHA, "bsbs_cv": CV,
-        "step": STEP, "seeds": SEEDS, "sizes": SIZES, "xgboost_trials": TRIALS,
+        "step": STEP, "bsbs_step": STEP, "rfe_step": rfe_step(mode), "rfe_refresh_every": RFE_REFRESH_EVERY,
+        "seeds": SEEDS, "sizes": SIZES, "xgboost_trials": TRIALS,
+        "xgboost_max_trees": MAX_TREES_RAYLEIGH_7NM if mode == "max_rayleigh_7nm" else MAX_TREES,
+        "xgboost_early_stopping_rounds": STOP_ROUNDS,
     })
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
@@ -326,6 +371,10 @@ def main():
                        help="максимум вне полос Рэлея, без масштабирования каналов")
     modes.add_argument("--max-including-rayleigh", dest="mode", action="store_const", const="max_all",
                        help="максимум по всей матрице, без масштабирования каналов")
+    modes.add_argument("--max-excluding-raman", dest="mode", action="store_const", const="max_no_raman",
+                       help="максимум вне полос Рэлея и КР воды, без масштабирования каналов")
+    modes.add_argument("--max-rayleigh-7nm", dest="mode", action="store_const", const="max_rayleigh_7nm",
+                       help="занулить полосы Рэлея ±7 нм и поделить спектр на оставшийся максимум")
     parser.set_defaults(mode="zscore")
     parser.add_argument("--status", action="store_true")
     args = parser.parse_args()

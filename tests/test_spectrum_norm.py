@@ -7,6 +7,7 @@ from src.preprocessing.spectrum_norm import (
     SPECTRUM_NORMS,
     fluorescence_mask,
     normalize_spectra,
+    water_raman_mask,
 )
 
 
@@ -57,6 +58,31 @@ def test_max_all_includes_scatter_without_removing_channels():
     np.testing.assert_allclose(full.max(axis=1), 1.0)
     np.testing.assert_allclose(full, X / X.max(axis=1, keepdims=True))
     assert np.all(full[:, mask].max(axis=1) < outside[:, mask].max(axis=1))
+
+
+def test_max_with_lab_rayleigh_window_zeroes_scatter():
+    mask = np.ones((len(EXC_NM), len(EM_NM)), dtype=bool)
+    for row, excitation in enumerate(EXC_NM):
+        for offset in range(-7, 8):
+            mask[row, (EM_NM == excitation + offset) | (EM_NM == 2 * excitation + offset)] = False
+
+    np.testing.assert_array_equal(fluorescence_mask(7, 7), mask.ravel())
+    X = _spectra()
+    masked = X * mask.ravel()
+    maximum = masked.max(axis=1, keepdims=True)
+    result = normalize_spectra(X, "max_rayleigh_7nm", n_train=len(X))
+    assert result.shape == X.shape
+    np.testing.assert_array_equal(result, masked / maximum)
+
+
+def test_max_no_raman_excludes_scatter_only_from_denominator():
+    outside_rayleigh = fluorescence_mask()
+    raman = water_raman_mask()
+    X = np.where(~outside_rayleigh, 30.0, np.where(raman, 20.0, 10.0))[None, :]
+
+    np.testing.assert_array_equal(normalize_spectra(X, "max", n_train=1), X / 20.0)
+    test = normalize_spectra(X, "max_no_raman", n_train=1)
+    np.testing.assert_array_equal(test, X / 10.0)
 
 
 def test_row_max_scales_each_excitation_row_separately():

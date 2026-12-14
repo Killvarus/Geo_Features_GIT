@@ -8,6 +8,7 @@
 |испускание − 2·возбуждение| ≤ 15 нм, 224 канала) в статистики нормировок не
 входят: их интенсивность на порядки выше флуоресценции и определялась бы ими.
 Делятся при этом все каналы, включая рассеяние.
+В режиме max_rayleigh_7nm полосы ±7 нм зануляются и в выходной матрице.
 
   raw     — без изменений;
   max     — на максимум спектра вне линий рассеяния;
@@ -25,13 +26,24 @@ N_EM = 201
 EXC_NM = np.array([280 + 5 * i for i in range(N_EXC)])
 EM_NM = np.arange(375, 576)
 SPECTRUM_NORMS = ("raw", "max", "area", "snv", "row_max")
+LAB_RAYLEIGH_HALF_WIDTH_NM = 7
+WATER_RAMAN_SHIFT_CM_INV = (3200, 3600)
 
 
-def fluorescence_mask() -> np.ndarray:
+def fluorescence_mask(first_order_nm: int = 10, second_order_nm: int = 15) -> np.ndarray:
     """True для каналов вне линий рассеяния, форма (5427,)."""
     excitation, emission = np.meshgrid(EXC_NM, EM_NM, indexing="ij")
-    scatter = (np.abs(emission - excitation) <= 10) | (np.abs(emission - 2 * excitation) <= 15)
+    scatter = (np.abs(emission - excitation) <= first_order_nm) | (
+        np.abs(emission - 2 * excitation) <= second_order_nm
+    )
     return ~scatter.ravel()
+
+
+def water_raman_mask() -> np.ndarray:
+    """True для расчётной стоксовой полосы КР воды."""
+    shift = 1e7 / EXC_NM[:, None] - 1e7 / EM_NM[None, :]
+    lower, upper = WATER_RAMAN_SHIFT_CM_INV
+    return ((shift >= lower) & (shift <= upper)).ravel()
 
 
 def _positive(denominator: np.ndarray, what: str) -> np.ndarray:
@@ -77,10 +89,17 @@ def normalize_spectra(X: np.ndarray, method: str, n_train: int) -> np.ndarray:
     X = np.asarray(X, dtype=float)
     if X.ndim != 2 or X.shape[1] != N_EXC * N_EM:
         raise ValueError(f"ожидалась матрица (*, {N_EXC * N_EM})")
+    if method == "max_rayleigh_7nm":
+        mask = fluorescence_mask(LAB_RAYLEIGH_HALF_WIDTH_NM, LAB_RAYLEIGH_HALF_WIDTH_NM)
+        masked = np.where(mask, X, 0.0)
+        maximum = masked.max(axis=1, keepdims=True)
+        return masked / _positive(maximum, "максимум")
     mask = fluorescence_mask()
     if method == "raw":
         return X.copy()
-    if method in ("max", "max_all"):
+    if method == "max_no_raman":
+        mask = mask & ~water_raman_mask()
+    if method in ("max", "max_all", "max_no_raman"):
         region = X if method == "max_all" else X[:, mask]
         return X / _positive(region.max(axis=1, keepdims=True), "максимум")
     if method == "area":
@@ -92,4 +111,5 @@ def normalize_spectra(X: np.ndarray, method: str, n_train: int) -> np.ndarray:
         cube = X.reshape(len(X), N_EXC, N_EM)
         inside = np.where(mask.reshape(N_EXC, N_EM)[None], np.abs(cube), 0.0)
         return (cube / _positive(inside.max(axis=2, keepdims=True), "максимум строки")).reshape(len(X), -1)
-    raise ValueError(f"нормировка по спектру должна быть одной из {(*SPECTRUM_NORMS, 'max_all')}")
+    allowed = (*SPECTRUM_NORMS, "max_all", "max_no_raman", "max_rayleigh_7nm")
+    raise ValueError(f"нормировка по спектру должна быть одной из {allowed}")

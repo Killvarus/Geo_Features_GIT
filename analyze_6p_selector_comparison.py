@@ -112,21 +112,22 @@ def load_rankings():
             for split, ion, method in itertools.product(SPLITS, TARGETS, SELECTORS)}
 
 
-def draw_selection_frequency(frames, spectrum):
+def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None):
     """Число итоговых наборов, содержащих каждый канал, при фиксированных ионе и k."""
     rank_matrices = {
         key: parts_matrix(dict(zip(frame["Feature"], frame["Individual_Rank"])))
         for key, frame in frames.items()
     }
     coordinates = pd.DataFrame(itertools.product(EXC_NM, EM_NM), columns=["excitation_nm", "emission_nm"])
-    scopes = {
-        "cv1": (("cv1",), KS),
-        "cv2": (("cv2",), COMMON),
-        "cv3": (("cv3",), COMMON),
-        "cv1_cv2_cv3": (SPLITS, COMMON),
-    }
+    if scopes is None:
+        scopes = {
+            "cv1": (("cv1",), KS),
+            "cv2": (("cv2",), COMMON),
+            "cv3": (("cv3",), COMMON),
+            "cv1_cv2_cv3": (SPLITS, COMMON),
+        }
     for scope, (splits, sizes) in scopes.items():
-        out = OUT / "selection_frequency" / scope
+        out = (OUT if output is None else output) / "selection_frequency" / scope
         max_count = len(splits) * len(SELECTORS)
         rankings = {ion: np.stack([rank_matrices[split, ion, method]
                                   for split, method in itertools.product(splits, SELECTORS)])
@@ -203,23 +204,23 @@ def draw_curves(scores, runs):
                 sub = data[data["ion"].eq(ion)]
                 full = sub.loc[sub["selection"].eq(ALL), field].mean()
                 for method in SELECTORS:
-                    values = sub[sub["selection"].eq(method)].groupby("k")[field].mean().reindex(ks[:-1])
-                    spread = errors.loc[ion, method].reindex(ks[:-1]) if errors is not None else None
-                    ax.errorbar(ks[:-1], values, yerr=spread, fmt="o-", color=COLORS[method],
+                    values = sub[sub["selection"].eq(method)].groupby("k")[field].mean().reindex(ks)
+                    values.loc[FULL] = full
+                    spread = None
+                    if errors is not None:
+                        spread = errors.loc[ion, method].reindex(ks)
+                        spread.loc[FULL] = errors.loc[ion, ALL, FULL]
+                    ax.errorbar(ks, values, yerr=spread, fmt="o-", color=COLORS[method],
                                 label=SELECTION_NAMES[method], markersize=3.8, linewidth=1.5,
                                 elinewidth=1.8, capsize=3.5, capthick=1.5)
-                ax.axhline(full, color="#5a5a5a", linestyle="--", linewidth=1.05)
-                full_spread = errors.loc[ion, ALL, FULL] if errors is not None else None
-                ax.errorbar(FULL, full, yerr=full_spread, fmt="D", color="#5a5a5a",
-                            markersize=4.5, elinewidth=1.8, capsize=3.5, capthick=1.5,
-                            label="Все 5427 каналов")
+                ax.axhline(full, color="#5a5a5a", linestyle="--", linewidth=1.05, zorder=1)
                 ax.set_title(ION_NAMES[ion])
                 ax.set_xscale("log")
                 ax.set_xticks(ks, ks, rotation=63, ha="right", fontsize=8)
                 ax.minorticks_off()
                 format_ax(ax)
             handles, labels = axes.flat[0].get_legend_handles_labels()
-            fig.legend(handles, labels, loc="lower center", ncols=5, frameon=False, fontsize=9)
+            fig.legend(handles, labels, loc="lower center", ncols=len(SELECTORS), frameon=False, fontsize=9)
             part = "тест" if sample == "test" else "валидация"
             spread_note = " · ± SD по двум seed" if model == "perceptron" else ""
             fig.suptitle(f"{MODEL_NAMES[model]} · {part} · {cohort}{spread_note}")
@@ -359,6 +360,10 @@ def main():
                        help="максимум вне полос Рэлея")
     modes.add_argument("--max-including-rayleigh", dest="mode", action="store_const", const="max_all",
                        help="максимум по всей матрице")
+    modes.add_argument("--max-excluding-raman", dest="mode", action="store_const", const="max_no_raman",
+                       help="максимум вне полос Рэлея и КР воды")
+    modes.add_argument("--max-rayleigh-7nm", dest="mode", action="store_const", const="max_rayleigh_7nm",
+                       help="зануление полос Рэлея ±7 нм и деление на максимум")
     args = parser.parse_args()
     if args.mode:
         ROOT = BASE / "experiments" / f"6p_selector_comparison_{args.mode}"
