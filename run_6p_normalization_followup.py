@@ -92,10 +92,11 @@ def load(project, split, ion, spectrum):
     return pd.DataFrame(values, columns=feature_names()), pd.Series(y, name=ion)
 
 
-def checked_ranking(path):
+def checked_ranking(path, *, features=None):
     ranking = pd.read_csv(path)
-    if (len(ranking) != FULL or set(ranking["Feature"]) != set(feature_names())
-            or set(ranking["Individual_Rank"]) != set(range(1, FULL + 1))):
+    features = set(feature_names() if features is None else features)
+    if (len(ranking) != len(features) or set(ranking["Feature"]) != features
+            or set(ranking["Individual_Rank"]) != set(range(1, len(features) + 1))):
         raise ValueError(f"Повреждённый рейтинг {path}")
     return ranking
 

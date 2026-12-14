@@ -134,7 +134,7 @@ def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None, sele
                     for ion in TARGETS}
         split_label = f"{splits[0].upper()}–{splits[-1].upper()}" if len(splits) > 1 else splits[0].upper()
         for k in sizes:
-            counts = {ion: (ranks <= k).sum(axis=0) for ion, ranks in rankings.items()}
+            counts = {ion: ((ranks > 0) & (ranks <= k)).sum(axis=0) for ion, ranks in rankings.items()}
             if any(matrix.sum() != max_count * k for matrix in counts.values()):
                 raise ValueError(f"{scope}, k={k}: число попаданий не равно числу каналов во всех наборах")
             save_frequency_grid(

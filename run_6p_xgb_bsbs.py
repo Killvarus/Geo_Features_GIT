@@ -10,21 +10,24 @@ from time import perf_counter
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import KFold
+from sklearn.model_selection import train_test_split
 from xgboost import XGBRegressor
 
 import run_6p_sgd_comparison as sgd
-from run_6p_normalization_followup import CV, FULL, KS, checked_ranking, load, run_jobs
+from run_6p_normalization_followup import FULL, checked_ranking, load, run_jobs
 from run_6p_selector_comparison import SEEDS, TARGETS, root, tune, write_json
 from src.models.linear_selection import _ordered, _ranks, packet_size
 
 
-EXPERIMENT = "6p_xgb_bsbs_cv1_step20"
+EXPERIMENT = "6p_xgb_bsbs_cv1_top750_step20"
 SELECTOR = "xgb_bsbs"
+SIZES = (10, 25, 50, 100, 250, 400, 550, 750)
+N_CANDIDATES = SIZES[-1]
 STEP = .20
 CHUNK = 8
-FOLD_SEED = 0
-FOLDS = ()
+HOLDOUT_FRACTION = .20
+HOLDOUT_SEED = 0
+PARTITION = ()
 PARAMETERS = {}
 
 
@@ -32,31 +35,54 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def choose_selector(baseline):
+    """Средняя MAE в долях MAE модели на полном наборе того же иона."""
+    data = baseline.loc[baseline["split"].eq(sgd.SPLIT) & baseline["model"].eq("perceptron")]
+    reference = data.loc[data["selection"].eq(sgd.ALL) & data["k"].eq(FULL)]
+    reference = reference.set_index("ion")["mae_valid"].reindex(TARGETS)
+    if not np.isfinite(reference).all() or reference.le(0).any():
+        raise ValueError("Нет положительной конечной MAE на полном наборе для каждого иона")
+    keys = pd.MultiIndex.from_product([sgd.SELECTORS, TARGETS, sgd.KS], names=["selection", "ion", "k"])
+    points = data.loc[data["selection"].isin(sgd.SELECTORS)].set_index(keys.names).reindex(keys)
+    if not np.isfinite(points["mae_valid"]).all():
+        raise ValueError("Валидационные результаты первого эксперимента неполны")
+    points = points.reset_index()[["selection", "ion", "k", "mae_valid"]]
+    points["full_mae_valid"] = points["ion"].map(reference)
+    points["relative_mae_valid"] = points["mae_valid"] / points["full_mae_valid"]
+    by_ion = points.groupby(["selection", "ion"])["relative_mae_valid"].mean().unstack()
+    methods = by_ion.assign(mean_relative_mae_valid=by_ion.mean(axis=1)).reset_index()
+    methods = methods.sort_values(["mean_relative_mae_valid", "selection"], ignore_index=True)
+    return methods.iloc[0]["selection"], methods, points
+
+
+def split_indices(n_samples):
+    return train_test_split(np.arange(n_samples), test_size=HOLDOUT_FRACTION, random_state=HOLDOUT_SEED)
+
+
 def initialize_worker(project, ion, parameters):
-    global FOLDS, PARAMETERS
+    global PARTITION, PARAMETERS
     x, y = load(project, sgd.SPLIT, ion, sgd.MODE)
     values = x.iloc[:sgd.N_TRAIN].to_numpy(dtype=np.float32)
     target = y.iloc[:sgd.N_TRAIN].to_numpy(dtype=np.float64)
-    folds = KFold(n_splits=CV, shuffle=True, random_state=FOLD_SEED)
-    FOLDS = tuple((values[fit], target[fit], values[valid], target[valid]) for fit, valid in folds.split(values))
+    fit, valid = split_indices(len(values))
+    PARTITION = values[fit], target[fit], values[valid], target[valid]
     PARAMETERS = parameters
 
 
 def score_batch(active, candidates):
     """-1 обозначает модель на всех активных каналах."""
     started = perf_counter()
+    x_fit, y_fit, x_valid, y_valid = PARTITION
     errors = []
     for channel in candidates:
         selected = active if channel == -1 else active[active != channel]
-        sse = 0.
-        for x_fit, y_fit, x_valid, y_valid in FOLDS:
-            if selected.size:
-                model = XGBRegressor(**PARAMETERS).fit(x_fit[:, selected], y_fit)
-                prediction = model.predict(x_valid[:, selected])
-            else:
-                prediction = y_fit.mean()
-            residual = y_valid - prediction
-            sse += float(residual @ residual)
+        if selected.size:
+            model = XGBRegressor(**PARAMETERS).fit(x_fit[:, selected], y_fit)
+            prediction = model.predict(x_valid[:, selected])
+        else:
+            prediction = y_fit.mean()
+        residual = y_valid - prediction
+        sse = float(residual @ residual)
         if not np.isfinite(sse):
             raise ValueError(f"Неконечная ошибка при исключении канала {channel}")
         errors.append(sse)
@@ -98,16 +124,20 @@ def score_iteration(pool, remaining, checkpoint, label):
     }
 
 
-def make_ranking(project, ion, parameters, workers, out):
+def make_ranking(project, ion, parameters, workers, out, candidates):
     directory = out / sgd.SPLIT / "rankings" / SELECTOR / ion
     result = directory / "selection.json"
     if result.is_file():
-        checked_ranking(directory / "ranking.csv")
+        checked_ranking(directory / "ranking.csv", features=candidates)
         return read_json(result)
     x, _ = load(project, sgd.SPLIT, ion, sgd.MODE)
     names = list(x.columns)
+    _, valid = split_indices(min(len(x), sgd.N_TRAIN))
+    n_valid = len(valid)
     del x
-    remaining = np.arange(len(names))
+    remaining = np.flatnonzero(pd.Index(names).isin(candidates))
+    if len(remaining) != len(candidates):
+        raise ValueError(f"{ion}: часть каналов из исходного рейтинга отсутствует в спектрах")
     scores, packets, history = {}, [], []
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
                              initializer=initialize_worker, initargs=(project, ion, parameters)) as pool:
@@ -115,15 +145,15 @@ def make_ranking(project, ion, parameters, workers, out):
             iteration = len(packets) + 1
             base, sse, duration = score_iteration(pool, remaining, directory / "progress" / f"step_{iteration:03d}",
                                                   f"{ion} · шаг {iteration} · {len(remaining)} каналов")
-            delta = (sse - base) / sgd.N_TRAIN
+            delta = (sse - base) / n_valid
             count = packet_size(len(remaining), STEP)
             removed = _ordered(remaining, delta, names, descending=False)[:count]
             packet = remaining[removed].tolist()
             scores.update(zip(packet, delta[removed]))
             packets.append(packet)
             history.append({"iteration": iteration, "n_features": len(remaining), "dropped": count,
-                            "mse_full": base / sgd.N_TRAIN, "fits": CV * (len(remaining) + 1)
-                            if len(remaining) > 1 else CV, **duration})
+                            "mse_full": base / n_valid, "fits": len(remaining) + (len(remaining) > 1),
+                            **duration})
             remaining = np.delete(remaining, removed)
     _ranks(names, packets, scores).to_csv(directory / "ranking.csv", index=False)
     steps = pd.DataFrame(history)
@@ -151,20 +181,22 @@ def get_parameters(project, source, out, ion):
     return parameters
 
 
-def benchmark(project, ion, parameters):
+def benchmark(project, ion, parameters, candidates):
     initialize_worker(project, ion, parameters)
-    for width in (500, 3000, FULL):
-        remaining = np.linspace(0, FULL - 1, num=width, dtype=int)
+    x, _ = load(project, sgd.SPLIT, ion, sgd.MODE)
+    for width in (250, 500, N_CANDIDATES):
+        remaining = np.flatnonzero(x.columns.isin(candidates[:width]))
         timing = score_batch(remaining, (int(remaining[width // 2]),))
-        print(f"{ion} · {width} каналов · 1 исключение, {CV} обучений: "
+        print(f"{ion} · {width} каналов · 1 исключение, 1 обучение: "
               f"{timing['worker_seconds']:.2f} с", flush=True)
 
 
-def export_results(project, source, out, ranks):
+def export_results(project, source, out, ranks, baseline, winner, candidates):
     rank_keys = ["split", "selection", "ion"]
     paths = sorted(out.glob(f"cv1/models/{SELECTOR}/*/k*/seed*/point.json"))
     runs = pd.DataFrame([read_json(path) for path in paths])
-    expected = {(sgd.SPLIT, SELECTOR, "perceptron", ion, k, seed) for ion in TARGETS for k in KS for seed in SEEDS}
+    expected = {(sgd.SPLIT, SELECTOR, "perceptron", ion, k, seed)
+                for ion in TARGETS for k in SIZES for seed in SEEDS}
     if len(runs) != len(expected) or set(runs[sgd.KEY].itertuples(index=False, name=None)) != expected:
         raise ValueError("Набор завершённых запусков SGD не соответствует плану")
     scores = runs.groupby(sgd.KEY[:-1], as_index=False).agg(
@@ -172,18 +204,20 @@ def export_results(project, source, out, ranks):
         **{f"{metric}_std": (metric, "std") for metric in sgd.METRICS},
         training_seconds=("training_seconds", "sum"),
     ).merge(ranks, on=rank_keys, validate="many_to_one")
-    scores["total_seconds"] = scores["training_seconds"] + scores["selection_seconds"]
+    scores["pipeline_selection_seconds"] = scores["prefilter_seconds"] + scores["selection_seconds"]
+    scores["total_seconds"] = scores["training_seconds"] + scores["pipeline_selection_seconds"]
     scores["total_with_tuning_seconds"] = scores["total_seconds"] + scores["tuning_seconds"]
-    baseline = pd.read_csv(source / "metrics.csv")
-    baseline = baseline[baseline["selection"].isin(("bsbs", sgd.ALL))]
+    baseline = baseline.loc[baseline["selection"].eq(sgd.ALL)
+                            | (baseline["selection"].eq(winner) & baseline["k"].le(N_CANDIDATES))]
     combined = pd.concat([baseline, scores], ignore_index=True)
     runs.to_csv(out / "runs.csv", index=False, encoding="utf-8-sig")
     scores.to_csv(out / "metrics.csv", index=False, encoding="utf-8-sig")
-    combined.to_csv(out / "comparison_with_ridge_bsbs.csv", index=False, encoding="utf-8-sig")
-    ridge_ranks = pd.read_csv(source / "rankings.csv")
-    sgd.plot_results(project, combined, pd.concat([ridge_ranks, ranks], ignore_index=True), out,
-                     extra_selector=(SELECTOR, "BSBS · XGBoost · 20%"),
-                     ranking_sources={"bsbs": source})
+    combined.to_csv(out / "comparison_with_prefilter.csv", index=False, encoding="utf-8-sig")
+    prior_ranks = pd.read_csv(source / "rankings.csv")
+    sgd.plot_results(project, combined, pd.concat([prior_ranks, ranks], ignore_index=True), out,
+                     selectors=(winner, SELECTOR), label_overrides={SELECTOR: "BSBS · XGBoost · 20%"},
+                     ranking_sources={winner: source}, sizes=SIZES,
+                     ranked_features={(SELECTOR, ion): names for ion, names in candidates.items()})
 
 
 def main():
@@ -207,42 +241,60 @@ def main():
             else:
                 print(f"{ion}: рейтинг ожидает запуска")
         finished = sum((p.parent / "learning.npz").is_file() for p in out.glob("cv1/models/*/*/k*/seed*/point.json"))
-        print(f"Обучения SGD: {finished}/{len(TARGETS) * len(KS) * len(SEEDS)}")
+        print(f"Обучения SGD: {finished}/{len(TARGETS) * len(SIZES) * len(SEEDS)}")
         return
     if not ((source / "metrics.csv").is_file() and (project / f"{sgd.EXPERIMENT}_results.tar.gz").is_file()):
         parser.error("Сначала завершите очередь CV1 · SGD и дождитесь её архива")
     protocol = read_json(source / "protocol.json")
     if protocol.get("sgd") != sgd.CONFIG or protocol.get("spectrum_norm") != sgd.MODE or protocol.get("split") != sgd.SPLIT:
         raise ValueError(f"Первый эксперимент использовал другой протокол: {source}")
+    baseline = pd.read_csv(source / "metrics.csv")
+    winner, methods, points = choose_selector(baseline)
+    candidates = {
+        ion: checked_ranking(source / sgd.SPLIT / "rankings" / winner / ion / "ranking.csv")
+        .sort_values("Individual_Rank")["Feature"].head(N_CANDIDATES).tolist()
+        for ion in TARGETS
+    }
     if args.benchmark:
         parameters = get_parameters(project, source, out, args.benchmark)
-        benchmark(project, args.benchmark, parameters["parameters"])
+        benchmark(project, args.benchmark, parameters["parameters"], candidates[args.benchmark])
         return
     widths = []
-    p = FULL
+    p = N_CANDIDATES
     while p:
         widths.append(p)
         p -= packet_size(p, STEP)
-    fits = CV * (sum(p + 1 for p in widths) - 1)
+    fits = sum(p + 1 for p in widths) - 1
     manifest = {"split": sgd.SPLIT, "spectral_protocol": protocol, "step": STEP,
-                "metric": "pooled_cv_mse", "folds": CV, "fold_seed": FOLD_SEED,
-                "sizes": list(KS), "planned_xgboost_fits_per_ion": fits, "batch_size": CHUNK,
+                "metric": "holdout_mse", "holdout_fraction": HOLDOUT_FRACTION, "holdout_seed": HOLDOUT_SEED,
+                "prefilter_selection": winner, "prefilter_metric": "mean_mae_valid_divided_by_full_mae_valid",
+                "prefilter_sizes": list(sgd.KS), "candidates": candidates,
+                "sizes": list(SIZES), "planned_xgboost_fits_per_ion": fits, "batch_size": CHUNK,
                 "baseline_experiment": sgd.EXPERIMENT}
     path = out / "protocol.json"
     if path.is_file() and read_json(path) != manifest:
         raise ValueError(f"Протокол расчёта изменился: {out}")
     write_json(path, manifest)
-    print(f"CV1 · {len(widths)} итераций и {fits} обучений XGBoost на ион", flush=True)
+    methods.to_csv(out / "prefilter_methods.csv", index=False, encoding="utf-8-sig")
+    points.to_csv(out / "prefilter_validation_points.csv", index=False, encoding="utf-8-sig")
+    prior_ranks = pd.read_csv(source / "rankings.csv")
+    prefilter_timing = prior_ranks.loc[prior_ranks["split"].eq(sgd.SPLIT) & prior_ranks["selection"].eq(winner)]
+    prefilter_timing = prefilter_timing.set_index("ion")["selection_seconds"].reindex(TARGETS)
+    if not np.isfinite(prefilter_timing).all():
+        raise ValueError(f"{winner}: нет времени исходного отбора для каждого иона")
+    print(f"CV1 · победитель {winner} · {N_CANDIDATES} каналов, {len(widths)} итерации "
+          f"и {fits} обучений XGBoost на ион", flush=True)
     rows = []
     for ion in TARGETS:
         tuned = get_parameters(project, source, out, ion)
-        info = make_ranking(project, ion, tuned["parameters"], args.workers, out)
+        info = make_ranking(project, ion, tuned["parameters"], args.workers, out, candidates[ion])
         rows.append({"split": sgd.SPLIT, "selection": SELECTOR, "ion": ion,
-                     "tuning_seconds": tuned["tuning_seconds"], **info})
+                     "prefilter_seconds": prefilter_timing[ion], "tuning_seconds": tuned["tuning_seconds"], **info})
         pd.DataFrame(rows).to_csv(out / "rankings.csv", index=False, encoding="utf-8-sig")
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=get_context("spawn")) as workers:
-        run_jobs(workers, partial(sgd.fit, project, out), ((SELECTOR, ion, KS) for ion in TARGETS), "CV1 · SGD")
-    export_results(project, source, out, pd.DataFrame(rows))
+        jobs = ((SELECTOR, ion, SIZES, tuple(candidates[ion])) for ion in TARGETS)
+        run_jobs(workers, partial(sgd.fit, project, out), jobs, "CV1 · SGD")
+    export_results(project, source, out, pd.DataFrame(rows), baseline, winner, candidates)
 
 
 if __name__ == "__main__":
