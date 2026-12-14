@@ -21,6 +21,26 @@ if [[ "${1:-}" == --sgd-cv1 ]]; then
     exit 0
 fi
 
+if [[ "${1:-}" == --xgb-bsbs-cv1 ]]; then
+    shift
+    experiment=6p_xgb_bsbs_cv1_step20
+    mkdir -p "logs/$experiment"
+    exec 8>"logs/$experiment/queue.lock"
+    flock -n 8 || { printf '%s\n' 'Очередь CV1 · BSBS с XGBoost уже работает.' >&2; exit 1; }
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1
+    if [[ "${1:-}" == --benchmark ]]; then
+        "$python_bin" run_6p_xgb_bsbs.py "$@"
+        exit 0
+    fi
+    printf '%s: начало CV1 · BSBS с XGBoost · пакет 20%%\n' "$(date -Is)"
+    "$python_bin" run_6p_xgb_bsbs.py "$@"
+    archive="${experiment}_results.tar.gz"
+    tar -czf "$archive.tmp" "experiments/$experiment"
+    mv -- "$archive.tmp" "$archive"
+    printf '%s: архив готов: %s/%s\n' "$(date -Is)" "$PWD" "$archive"
+    exit 0
+fi
+
 if [[ "${1:-}" == --compare-rayleigh ]]; then
     shift
     mkdir -p logs/6p_selector_rayleigh

@@ -112,7 +112,7 @@ def load_rankings():
             for split, ion, method in itertools.product(SPLITS, TARGETS, SELECTORS)}
 
 
-def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None):
+def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None, selectors=SELECTORS):
     """Число итоговых наборов, содержащих каждый канал, при фиксированных ионе и k."""
     rank_matrices = {
         key: parts_matrix(dict(zip(frame["Feature"], frame["Individual_Rank"])))
@@ -128,9 +128,9 @@ def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None):
         }
     for scope, (splits, sizes) in scopes.items():
         out = (OUT if output is None else output) / "selection_frequency" / scope
-        max_count = len(splits) * len(SELECTORS)
+        max_count = len(splits) * len(selectors)
         rankings = {ion: np.stack([rank_matrices[split, ion, method]
-                                  for split, method in itertools.product(splits, SELECTORS)])
+                                  for split, method in itertools.product(splits, selectors)])
                     for ion in TARGETS}
         split_label = f"{splits[0].upper()}–{splits[-1].upper()}" if len(splits) > 1 else splits[0].upper()
         for k in sizes:
