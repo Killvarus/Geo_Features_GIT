@@ -231,50 +231,55 @@ def draw_curves(scores, runs):
             plt.close(fig)
 
 
-def best_curves(scores):
+def best_curves(scores, *, output=None, selectors=SELECTORS, sizes=KS, ions=TARGETS,
+                selection_names=None, selection_colors=None, include_full=True, model_names=None):
     """Фиксируем одну комбинацию на всю кривую по среднему MAE CV1 validation."""
     cv1 = scores[scores["split"].eq("cv1")]
-    validation = (cv1[cv1["selection"].isin(SELECTORS)]
+    validation = (cv1[cv1["selection"].isin(selectors)]
                   .groupby(["ion", "model", "selection"], as_index=False)
                   .agg(points=("k", "nunique"), mae_valid_mean=("mae_valid", "mean"),
                        mae_test_mean=("mae_test", "mean")))
-    if not validation["points"].eq(len(KS)).all():
+    if not validation["points"].eq(len(sizes)).all():
         raise ValueError("Для сравнения кривых нужна одинаковая сетка CV1")
     validation = validation.sort_values(["mae_valid_mean", "model", "selection"])
-    destination = OUT / "best_curves"
+    destination = (OUT if output is None else output) / "best_curves"
     model_colors = dict(zip(MODELS, ("#39649b", "#ae5516", "#187356")))
-    sizes = (*KS, FULL)
+    model_names = MODEL_NAMES | (model_names or {})
+    selection_names = SELECTION_NAMES | (selection_names or {})
+    selection_colors = COLORS | (selection_colors or {})
+    curve_selections = (ALL,) if include_full else ()
+    plot_sizes = (*sizes, FULL) if include_full else sizes
     choices = []
     for group, name, order, colors in (
         ("model", "by_model", MODELS, model_colors),
-        ("selection", "by_selection", SELECTORS, COLORS),
+        ("selection", "by_selection", selectors, selection_colors),
     ):
         selected = validation.drop_duplicates(["ion", group])
         choices.append(selected.assign(comparison=name))
         for metric, axis_label in (("mae_test", "MAE, мМ"), ("r2_test", "R²")):
             folder = destination / name / metric.removesuffix("_test")
             folder.mkdir(parents=True, exist_ok=True)
-            for ion in TARGETS:
+            for ion in ions:
                 fig, ax = plt.subplots(figsize=(8.6, 5.1), layout="constrained")
                 local = cv1[cv1["ion"].eq(ion)]
                 configs = selected[selected["ion"].eq(ion)].set_index(group).loc[list(order)].reset_index()
                 for row, marker in zip(configs.itertuples(index=False), ("o", "s", "^", "v")):
                     color = colors[getattr(row, group)]
-                    matches = local["model"].eq(row.model) & local["selection"].isin((row.selection, ALL))
-                    line = local[matches].set_index("k").loc[list(sizes)]
-                    label = f"{MODEL_NAMES[row.model]} · {SELECTION_NAMES[row.selection]}"
+                    matches = local["model"].eq(row.model) & local["selection"].isin((row.selection, *curve_selections))
+                    line = local[matches].set_index("k").loc[list(plot_sizes)]
+                    label = f"{model_names[row.model]} · {selection_names[row.selection]}"
                     error = line[f"{metric}_std"] if row.model == "perceptron" else None
-                    ax.errorbar(sizes, line[metric], yerr=error, fmt=f"{marker}-", color=color, label=label,
+                    ax.errorbar(plot_sizes, line[metric], yerr=error, fmt=f"{marker}-", color=color, label=label,
                                 markersize=5, linewidth=1.75, elinewidth=1.5, capsize=3)
                 ax.set(xscale="log", xlabel="Число каналов", ylabel=axis_label,
                        title=f"{ION_NAMES[ion]} · CV1, тест")
-                ax.set_xticks(sizes, sizes, rotation=45, ha="right")
+                ax.set_xticks(plot_sizes, plot_sizes, rotation=45, ha="right")
                 ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
                 format_ax(ax)
                 ax.legend(frameon=False)
                 fig.savefig(folder / f"{ion}.png", dpi=165)
                 plt.close(fig)
-    csv("best_curves/choices.csv", pd.concat(choices, ignore_index=True))
+    pd.concat(choices, ignore_index=True).to_csv(destination / "choices.csv", index=False, encoding="utf-8-sig")
 
 
 def performance_maps(scores):

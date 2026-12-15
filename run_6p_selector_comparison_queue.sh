@@ -5,6 +5,22 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 python_bin=${1:?Укажи абсолютный путь к Python из geoVenv}
 shift
 
+if [[ "${1:-}" == --ranked-regressors ]]; then
+    shift
+    experiment=6p_ranked_regressors_NO3_Cu
+    mkdir -p "logs/$experiment"
+    exec 7>"logs/$experiment/queue.lock"
+    flock -n 7 || { printf '%s\n' 'Сравнение моделей уже работает.' >&2; exit 1; }
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1
+    printf '%s: начало сравнения Ridge, XGBoost и SGD на NO3 и Cu\n' "$(date -Is)"
+    "$python_bin" run_6p_ranked_regressors.py "$@"
+    archive="${experiment}_results.tar.gz"
+    tar -czf "$archive.tmp" "experiments/$experiment"
+    mv -- "$archive.tmp" "$archive"
+    printf '%s: архив готов: %s/%s\n' "$(date -Is)" "$PWD" "$archive"
+    exit 0
+fi
+
 if [[ "${1:-}" == --xgb-bsbs-other-prefilters ]]; then
     shift
     experiment=6p_xgb_bsbs_other_prefilters

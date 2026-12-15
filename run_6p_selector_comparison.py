@@ -219,24 +219,29 @@ def measurements(y_valid, y_test, valid, test, seconds, seed, **detail):
             **detail}
 
 
-def evaluate(project, split, selector, evaluator, ion, ks, *, mode="zscore"):
+def evaluate(project, split, selector, evaluator, ion, ks, *, mode="zscore",
+             destination=None, ranking=None, xgb_parameters=None):
     X, y = load(project, split, ion, SPECTRUM_BY_MODE[mode])
     if selector == "all_channels":
         ranking = X.columns.tolist()
-    else:
+    elif ranking is None:
         directory = rank_path(project, split, selector, ion, mode)
         ranking = checked_ranking(directory / "ranking.csv").sort_values("Individual_Rank")["Feature"].tolist()
     border = N_TRAIN + N_VALID
     y_train, y_valid, y_test = y.iloc[:N_TRAIN], y.iloc[N_TRAIN:border], y.iloc[border:]
-    tuned = read_tuning(project, split, ion, mode) if evaluator == "xgboost" else None
+    if evaluator == "xgboost" and xgb_parameters is None:
+        xgb_parameters = read_tuning(project, split, ion, mode)["parameters"]
     for k in ks:
-        directory = model_path(project, split, selector, evaluator, ion, k, mode)
+        directory = (model_path(project, split, selector, evaluator, ion, k, mode) if destination is None
+                     else destination / split / "models" / evaluator / selector / ion / f"k{k}")
         result = directory / "point.json"
         if result.is_file() and (directory / "predictions.npz").is_file():
             continue
         directory.mkdir(parents=True, exist_ok=True)
         # Сеть получает каналы в исходном порядке для любого выбранного подмножества.
         columns = X.columns[X.columns.isin(ranking[:k])]
+        if len(columns) != k:
+            raise ValueError(f"{split} {selector} {ion}: ожидалось {k} каналов, получено {len(columns)}")
         matrix = X[columns]
         x_train, x_valid, x_test = matrix.iloc[:N_TRAIN], matrix.iloc[N_TRAIN:border], matrix.iloc[border:]
         runs, val_predictions, test_predictions = [], [], []
@@ -256,14 +261,14 @@ def evaluate(project, split, selector, evaluator, ion, ks, *, mode="zscore"):
             if mode == "zscore":
                 scaler = StandardScaler().fit(x_train)
                 x_fit, x_val, x_eval = (scaler.transform(part) for part in (x_train, x_valid, x_test))
-            model = Ridge(alpha=ALPHA) if evaluator == "ridge" else XGBRegressor(**tuned["parameters"])
-            if tuned is not None:
+            model = Ridge(alpha=ALPHA) if evaluator == "ridge" else XGBRegressor(**xgb_parameters)
+            if evaluator == "xgboost":
                 x_fit, x_val, x_eval = (part.astype(np.float32) for part in (x_fit, x_val, x_eval))
             start = perf_counter()
             model.fit(x_fit, y_train)
             seconds = perf_counter() - start
             valid, test = model.predict(x_val), model.predict(x_eval)
-            runs.append(measurements(y_valid, y_test, valid, test, seconds, SEEDS[0] if tuned else None))
+            runs.append(measurements(y_valid, y_test, valid, test, seconds, SEEDS[0] if evaluator == "xgboost" else None))
             val_predictions.append(valid)
             test_predictions.append(test)
         np.savez_compressed(directory / "predictions.npz", valid=np.stack(val_predictions),
