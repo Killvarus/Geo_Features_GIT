@@ -112,7 +112,7 @@ def load_rankings():
             for split, ion, method in itertools.product(SPLITS, TARGETS, SELECTORS)}
 
 
-def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None, selectors=SELECTORS):
+def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None, selectors=SELECTORS, ions=TARGETS):
     """Число итоговых наборов, содержащих каждый канал, при фиксированных ионе и k."""
     rank_matrices = {
         key: parts_matrix(dict(zip(frame["Feature"], frame["Individual_Rank"])))
@@ -131,7 +131,7 @@ def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None, sele
         max_count = len(splits) * len(selectors)
         rankings = {ion: np.stack([rank_matrices[split, ion, method]
                                   for split, method in itertools.product(splits, selectors)])
-                    for ion in TARGETS}
+                    for ion in ions}
         split_label = f"{splits[0].upper()}–{splits[-1].upper()}" if len(splits) > 1 else splits[0].upper()
         for k in sizes:
             counts = {ion: ((ranks > 0) & (ranks <= k)).sum(axis=0) for ion, ranks in rankings.items()}
@@ -139,7 +139,7 @@ def draw_selection_frequency(frames, spectrum, *, output=None, scopes=None, sele
                 raise ValueError(f"{scope}, k={k}: число попаданий не равно числу каналов во всех наборах")
             save_frequency_grid(
                 spectrum,
-                [(ION_NAMES[ion], counts[ion]) for ion in TARGETS],
+                [(ION_NAMES[ion], counts[ion]) for ion in ions],
                 f"Частота отбора каналов · {split_label} · топ-{k}", out / f"top{k}.png", max_count,
             )
             table = coordinates.assign(**{ion: matrix.ravel() for ion, matrix in counts.items()})

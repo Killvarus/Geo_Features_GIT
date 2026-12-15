@@ -124,8 +124,8 @@ def score_iteration(pool, remaining, checkpoint, label):
     }
 
 
-def make_ranking(project, ion, parameters, workers, out, candidates):
-    directory = out / sgd.SPLIT / "rankings" / SELECTOR / ion
+def make_ranking(project, ion, parameters, workers, out, candidates, *, selector=SELECTOR):
+    directory = out / sgd.SPLIT / "rankings" / selector / ion
     result = directory / "selection.json"
     if result.is_file():
         checked_ranking(directory / "ranking.csv", features=candidates)
@@ -191,14 +191,19 @@ def benchmark(project, ion, parameters, candidates):
               f"{timing['worker_seconds']:.2f} с", flush=True)
 
 
-def export_results(project, source, out, ranks, baseline, winner, candidates):
+def summarize_refinements(out, ranks, jobs):
     rank_keys = ["split", "selection", "ion"]
-    paths = sorted(out.glob(f"cv1/models/{SELECTOR}/*/k*/seed*/point.json"))
-    runs = pd.DataFrame([read_json(path) for path in paths])
-    expected = {(sgd.SPLIT, SELECTOR, "perceptron", ion, k, seed)
-                for ion in TARGETS for k in SIZES for seed in SEEDS}
-    if len(runs) != len(expected) or set(runs[sgd.KEY].itertuples(index=False, name=None)) != expected:
-        raise ValueError("Набор завершённых запусков SGD не соответствует плану")
+    rows = []
+    for selector, ion in jobs:
+        for k in SIZES:
+            for seed in SEEDS:
+                folder = out / sgd.SPLIT / "models" / selector / ion / f"k{k}" / f"seed{seed}"
+                row = read_json(folder / "point.json")
+                if (tuple(row[key] for key in sgd.KEY) != (sgd.SPLIT, selector, "perceptron", ion, k, seed)
+                        or not (folder / "learning.npz").is_file()):
+                    raise ValueError(f"Результат SGD не соответствует плану: {folder}")
+                rows.append(row)
+    runs = pd.DataFrame(rows)
     scores = runs.groupby(sgd.KEY[:-1], as_index=False).agg(
         **{metric: (metric, "mean") for metric in sgd.METRICS},
         **{f"{metric}_std": (metric, "std") for metric in sgd.METRICS},
@@ -207,6 +212,11 @@ def export_results(project, source, out, ranks, baseline, winner, candidates):
     scores["pipeline_selection_seconds"] = scores["prefilter_seconds"] + scores["selection_seconds"]
     scores["total_seconds"] = scores["training_seconds"] + scores["pipeline_selection_seconds"]
     scores["total_with_tuning_seconds"] = scores["total_seconds"] + scores["tuning_seconds"]
+    return runs, scores
+
+
+def export_results(project, source, out, ranks, baseline, winner, candidates):
+    runs, scores = summarize_refinements(out, ranks, ((SELECTOR, ion) for ion in TARGETS))
     baseline = baseline.loc[baseline["selection"].eq(sgd.ALL)
                             | (baseline["selection"].eq(winner) & baseline["k"].le(N_CANDIDATES))]
     combined = pd.concat([baseline, scores], ignore_index=True)

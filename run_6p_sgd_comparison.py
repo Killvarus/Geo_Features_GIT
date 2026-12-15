@@ -30,20 +30,23 @@ PLAN = [(selector, ion, (FULL,) if selector == ALL else KS)
 
 
 def plot_results(project, scores, ranks, out, *, selectors=SELECTORS, label_overrides=None,
-                 ranking_sources=None, ranked_features=None, sizes=KS):
+                 ranking_sources=None, ranked_features=None, sizes=KS, ions=TARGETS, color_overrides=None):
     from analyze_6p_selector_comparison import COLORS, ION_NAMES, SELECTION_NAMES, draw_selection_frequency, format_ax
     from src.visualization.eem_selection import mean_train_matrix
     import matplotlib.pyplot as plt
 
     labels = SELECTION_NAMES | (label_overrides or {})
+    colors = COLORS | (color_overrides or {})
     ranking_sources = ranking_sources or {}
     full_grid = ranked_features is None
     ranked_features = ranked_features or {}
     plots = out / "curves"
     plots.mkdir(exist_ok=True)
     for metric in (*METRICS, "training_seconds", "total_seconds"):
-        fig, axes = plt.subplots(2, 3, figsize=(12, 7))
-        for ax, ion in zip(axes.flat, TARGETS):
+        single = len(ions) == 1
+        fig, axes = (plt.subplots(1, 1, figsize=(8.6, 5), squeeze=False) if single
+                     else plt.subplots(2, 3, figsize=(12, 7)))
+        for ax, ion in zip(axes.flat, ions):
             points = scores[scores["ion"].eq(ion)]
             reference = points[points["selection"].eq(ALL)]
             ax.set_title(ION_NAMES[ion])
@@ -53,7 +56,7 @@ def plot_results(project, scores, ranks, out, *, selectors=SELECTORS, label_over
                     values = pd.concat([values, reference])
                 ax.errorbar(values["k"], values[metric],
                             yerr=values[f"{metric}_std"] if metric in METRICS else None,
-                            fmt="o-", color=COLORS.get(selector, "#bd4529"), label=labels[selector], capsize=3)
+                            fmt="o-", color=colors.get(selector, "#bd4529"), label=labels[selector], capsize=3)
             if metric in METRICS:
                 ax.axhline(reference[metric].iloc[0], color="#666", ls="--", lw=.9, zorder=0)
             ax.set_xscale("log")
@@ -62,31 +65,33 @@ def plot_results(project, scores, ranks, out, *, selectors=SELECTORS, label_over
             ax.minorticks_off()
             format_ax(ax)
         handles, legend_labels = axes.flat[0].get_legend_handles_labels()
-        fig.legend(handles, legend_labels, loc="lower center", ncol=4, frameon=False)
+        fig.legend(handles, legend_labels, loc="lower center", ncol=2 if single else 4, frameon=False)
         sample = "тест" if metric.endswith("test") else "валидация"
         title = {"training_seconds": "Обучение", "total_seconds": "Отбор и обучение"}.get(
             metric, f"{sample} · ± SD по двум запускам")
         fig.suptitle(f"Персептрон SGD · CV1 · {title}")
-        fig.supxlabel("Число каналов", y=.07)
+        fig.supxlabel("Число каналов", y=.125 if single else .07)
         fig.supylabel("MAE, мМ" if metric.startswith("mae") else "R²" if metric.startswith("r2") else "Время, с")
-        fig.subplots_adjust(left=.09, right=.98, bottom=.19, top=.88, hspace=.58, wspace=.28)
+        fig.subplots_adjust(left=.13 if single else .09, right=.98, bottom=.25 if single else .19,
+                            top=.84 if single else .88, hspace=.58, wspace=.28)
         fig.savefig(plots / f"{metric}.png", dpi=150)
         plt.close(fig)
 
     duration = ranks.groupby("selection")["selection_seconds"].median().reindex(selectors)
     fig, ax = plt.subplots(figsize=(8, 3.5), constrained_layout=True)
-    ax.barh([labels[m] for m in selectors], duration, color=[COLORS.get(m, "#bd4529") for m in selectors])
-    ax.set(xlabel="Время построения рейтинга, с", title="Медиана по шести ионам · CV1", xscale="log")
+    ax.barh([labels[m] for m in selectors], duration, color=[colors.get(m, "#bd4529") for m in selectors])
+    title = ION_NAMES[ions[0]] if len(ions) == 1 else "Медиана по шести ионам"
+    ax.set(xlabel="Время построения рейтинга, с", title=f"{title} · CV1", xscale="log")
     fig.savefig(plots / "selection_seconds.png", dpi=150)
     plt.close(fig)
 
     frames = {(SPLIT, ion, selector): checked_ranking(
         ranking_sources.get(selector, out) / SPLIT / "rankings" / selector / ion / "ranking.csv",
         features=ranked_features.get((selector, ion)))
-        for selector in selectors for ion in TARGETS}
-    X, _ = load(project, SPLIT, TARGETS[0], MODE)
+        for selector in selectors for ion in ions}
+    X, _ = load(project, SPLIT, ions[0], MODE)
     draw_selection_frequency(frames, mean_train_matrix(X.to_numpy()), output=out,
-                             scopes={SPLIT: ((SPLIT,), sizes)}, selectors=selectors)
+                             scopes={SPLIT: ((SPLIT,), sizes)}, selectors=selectors, ions=ions)
 
 
 def fit(job_root, destination, selector, ion, ks, features=None):

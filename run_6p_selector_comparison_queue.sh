@@ -5,6 +5,30 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 python_bin=${1:?Укажи абсолютный путь к Python из geoVenv}
 shift
 
+if [[ "${1:-}" == --xgb-bsbs-other-prefilters ]]; then
+    shift
+    experiment=6p_xgb_bsbs_other_prefilters
+    mkdir -p "logs/$experiment"
+    exec 7>"logs/$experiment/queue.lock"
+    flock -n 7 || { printf '%s\n' 'Очередь NO3 → Cu уже работает.' >&2; exit 1; }
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1
+    for ion in NO3 Cu; do
+        directory="experiments/$experiment/$ion"
+        archive="${experiment}_${ion}_results.tar.gz"
+        if [[ -s "$archive" && -s "$directory/metrics.csv" ]]; then
+            printf '%s: архив %s уже готов: %s/%s\n' "$(date -Is)" "$ion" "$PWD" "$archive"
+            continue
+        fi
+        printf '%s: начало %s · три исходных рейтинга\n' "$(date -Is)" "$ion"
+        "$python_bin" run_6p_xgb_bsbs_other_prefilters.py "$@" --ion "$ion"
+        tar -czf "$archive.tmp" "$directory"
+        mv -- "$archive.tmp" "$archive"
+        printf '%s: архив %s готов: %s/%s\n' "$(date -Is)" "$ion" "$PWD" "$archive"
+    done
+    printf '%s: NO3 и Cu завершены, оба архива готовы\n' "$(date -Is)"
+    exit 0
+fi
+
 if [[ "${1:-}" == --sgd-xgb-bsbs-cv1 ]]; then
     shift
     mkdir -p logs/6p_sgd_xgb_bsbs_cv1

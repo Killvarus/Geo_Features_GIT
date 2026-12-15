@@ -291,7 +291,7 @@ def save_frequency_grid(
     shape = (N_EXC, N_EM)
     if spectrum.shape != shape or not panels or any(counts.shape != shape for _, counts in panels):
         raise ValueError(f"нужны матрицы {(N_EXC, N_EM)}")
-    ncols = 3
+    ncols = min(3, len(panels))
     nrows = math.ceil(len(panels) / ncols)
     colors = plt.get_cmap("turbo")(np.linspace(0, 1, max_count + 1))
     cmap = ListedColormap(colors)
@@ -300,7 +300,7 @@ def save_frequency_grid(
 
     with plt.rc_context({"font.family": "Times New Roman", "font.size": 13}):
         fig, axes = plt.subplots(
-            nrows, ncols, figsize=(15.4, 3.8 * nrows), squeeze=False,
+            nrows, ncols, figsize=(15.4 * ncols / 3, 3.8 * nrows), squeeze=False,
             sharex=True, sharey=True, layout="constrained",
         )
         for ax, (label, counts) in zip(axes.flat, panels):
